@@ -76,20 +76,34 @@ def all_recordings_summary(
     else:
         camera_list = allowed_cameras
 
-    # SQLite can't use the index for MIN/MAX with an IN list (scans every row);
-    # an ordered LIMIT 1 per end can.
-    def edge(order):
-        row = (
-            Recordings.select(Recordings.start_time)
-            .where(Recordings.camera << camera_list)
-            .order_by(order)
-            .limit(1)
-            .first()
-        )
-        return row.start_time if row else None
+    # one index seek per camera; MIN/MAX over an IN list scans every row
+    def first_start(after: float, before: float) -> float | None:
+        starts = [
+            Recordings.select(fn.MIN(Recordings.start_time))
+            .where(
+                Recordings.camera == camera,
+                Recordings.start_time >= after,
+                Recordings.start_time <= before,
+            )
+            .scalar()
+            for camera in camera_list
+        ]
+        return min((s for s in starts if s is not None), default=None)
 
-    min_time = edge(Recordings.start_time.asc())
-    max_time = edge(Recordings.start_time.desc())
+    min_time = first_start(float("-inf"), float("inf"))
+    max_time = max(
+        (
+            m
+            for m in (
+                Recordings.select(fn.MAX(Recordings.start_time))
+                .where(Recordings.camera == camera)
+                .scalar()
+                for camera in camera_list
+            )
+            if m is not None
+        ),
+        default=None,
+    )
 
     if min_time is None or max_time is None:
         return JSONResponse(content={})
@@ -98,23 +112,39 @@ def all_recordings_summary(
 
     days: dict[str, bool] = {}
 
+    # Walk day by day with an EXISTS probe per day, jumping over empty gaps.
+    # A DISTINCT over the day expression reads every row (seconds on a large
+    # database); this is one or two index seeks per day with recordings.
     for period_start, period_end, period_offset in dst_periods:
-        day_expr = ((Recordings.start_time + period_offset) / 86400).cast("int")
+        day_idx = int((period_start + period_offset) // 86400)
+        last_day = int((period_end + period_offset) // 86400)
 
-        period_query = (
-            Recordings.select(day_expr.alias("day_idx"))
-            .where(
-                (Recordings.camera << camera_list)
-                & (Recordings.end_time >= period_start)
-                & (Recordings.start_time <= period_end)
+        while day_idx <= last_day:
+            day_start = day_idx * 86400 - period_offset
+            day_end = day_start + 86400
+            lower = max(day_start, period_start)
+
+            has_recordings = (
+                Recordings.select(Recordings.id)
+                .where(
+                    (Recordings.camera << camera_list)
+                    & (Recordings.start_time >= lower)
+                    & (Recordings.start_time < day_end)
+                    & (Recordings.start_time <= period_end)
+                )
+                .exists()
             )
-            .distinct()
-            .namedtuples()
-        )
 
-        for g in period_query:
-            day_str = (dt.date(1970, 1, 1) + dt.timedelta(days=g.day_idx)).isoformat()
-            days[day_str] = True
+            if has_recordings:
+                day_str = (dt.date(1970, 1, 1) + dt.timedelta(days=day_idx)).isoformat()
+                days[day_str] = True
+                day_idx += 1
+                continue
+
+            next_start = first_start(day_end, period_end)
+            if next_start is None:
+                break
+            day_idx = max(day_idx + 1, int((next_start + period_offset) // 86400))
 
     return JSONResponse(content=dict(sorted(days.items())))
 
@@ -125,18 +155,18 @@ def all_recordings_summary(
 async def recordings_summary(camera_name: str, timezone: str = "utc"):
     """Returns hourly summary for recordings of given camera"""
 
-    time_range_query = (
-        Recordings.select(
-            fn.MIN(Recordings.start_time).alias("min_time"),
-            fn.MAX(Recordings.start_time).alias("max_time"),
-        )
+    # separate queries: SQLite answers a lone MIN or MAX with one index seek,
+    # but both together scan the camera's rows
+    min_time = (
+        Recordings.select(fn.MIN(Recordings.start_time))
         .where(Recordings.camera == camera_name)
-        .dicts()
-        .get()
+        .scalar()
     )
-
-    min_time = time_range_query.get("min_time")
-    max_time = time_range_query.get("max_time")
+    max_time = (
+        Recordings.select(fn.MAX(Recordings.start_time))
+        .where(Recordings.camera == camera_name)
+        .scalar()
+    )
 
     days: dict[str, dict] = {}
 
@@ -167,8 +197,11 @@ async def recordings_summary(camera_name: str, timezone: str = "utc"):
                 fn.SUM(Recordings.objects).alias("objects"),
             )
             .where(
+                # start_time only, so the summary index covers the query;
+                # end_time forced a table lookup per row (~20x slower). This
+                # also stops a segment spanning a DST change counting twice
                 (Recordings.camera == camera_name)
-                & (Recordings.end_time >= period_start)
+                & (Recordings.start_time >= period_start)
                 & (Recordings.start_time <= period_end)
             )
             .group_by((Recordings.start_time + period_offset).cast("int") / 3600)
@@ -230,19 +263,25 @@ async def recordings(
     camera_name: str,
     after: float = (datetime.now() - timedelta(hours=1)).timestamp(),
     before: float = datetime.now().timestamp(),
+    heatmap: bool = False,
 ):
     """Return specific camera recordings between the given 'after'/'end' times. If not provided the last hour will be used"""
+    # the 256-cell motion heatmap is most of each row's size and only motion
+    # search reads it, so it is opt-in
+    columns = [
+        Recordings.id,
+        Recordings.start_time,
+        Recordings.end_time,
+        Recordings.segment_size,
+        Recordings.motion,
+        Recordings.objects,
+        Recordings.duration,
+    ]
+    if heatmap:
+        columns.append(Recordings.motion_heatmap)
+
     recordings = (
-        Recordings.select(
-            Recordings.id,
-            Recordings.start_time,
-            Recordings.end_time,
-            Recordings.segment_size,
-            Recordings.motion,
-            Recordings.objects,
-            Recordings.motion_heatmap,
-            Recordings.duration,
-        )
+        Recordings.select(*columns)
         .where(
             Recordings.camera == camera_name,
             Recordings.start_time >= after - MAX_SEGMENT_DURATION,

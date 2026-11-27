@@ -52,7 +52,11 @@ from frigate.util.file import (
     load_event_snapshot_image,
 )
 from frigate.util.image import get_image_from_recording, get_image_quality_params
-from frigate.util.media import get_keyframe_before
+from frigate.util.media import (
+    clip_key_frame_durations,
+    get_keyframe_before,
+    get_keyframes,
+)
 from frigate.util.object import create_empty_regions_grid
 
 logger = logging.getLogger(__name__)
@@ -646,7 +650,10 @@ async def vod_ts(
         # segment. Snap clipFrom back to the preceding keyframe so the
         # segment always starts with a decodable frame.
         if "clipFrom" in clip:
-            keyframe_ms = get_keyframe_before(recording.path, clip["clipFrom"])
+            # ffprobe reads the file; keep it off the event loop
+            keyframe_ms = await asyncio.to_thread(
+                get_keyframe_before, recording.path, clip["clipFrom"]
+            )
             if keyframe_ms is not None:
                 gained = clip["clipFrom"] - keyframe_ms
                 clip["clipFrom"] = keyframe_ms
@@ -678,7 +685,18 @@ async def vod_ts(
             continue
 
         if min_duration_ms <= duration < max_duration_ms:
-            clip["keyFrameDurations"] = [duration]
+            key_frame_durations = None
+            if not clips:
+                # real keyframe gaps on the first clip let nginx-vod cut the
+                # short bootstrap segments, so playback starts after ~1s of
+                # video instead of a whole 10-20s segment. A single whole-clip
+                # duration is the only safe cut without them
+                key_frame_durations = clip_key_frame_durations(
+                    await asyncio.to_thread(get_keyframes, recording.path),
+                    clip.get("clipFrom", 0),
+                    duration,
+                )
+            clip["keyFrameDurations"] = key_frame_durations or [duration]
             clips.append(clip)
             durations.append(duration)
             logger.debug(

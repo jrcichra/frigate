@@ -30,6 +30,10 @@ export class DynamicVideoController {
   private annotationOffset: number;
   private timeToStart: number | undefined = undefined;
 
+  // called when a seek lands before or after the loaded source window, so
+  // the player can rebuild a source that covers it
+  public onSeekOutsideSource?: (time: number, play: boolean) => void;
+
   constructor(
     camera: string,
     playerController: HTMLVideoElement,
@@ -77,6 +81,7 @@ export class DynamicVideoController {
   seekToTimestamp(time: number, play: boolean = false) {
     if (time < this.timeRange.after || time > this.timeRange.before) {
       this.timeToStart = time;
+      this.onSeekOutsideSource?.(time, play);
       return;
     }
 

@@ -7,6 +7,7 @@ import os
 import subprocess as sp
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 from peewee import DatabaseError, chunked
@@ -879,12 +880,15 @@ def sync_all_media(
     return results
 
 
-def get_keyframe_before(path: str, offset_ms: int) -> int | None:
-    """Get the timestamp (ms) of the last keyframe at or before offset_ms.
+@lru_cache(maxsize=256)
+def get_keyframes(path: str) -> tuple[int, ...] | None:
+    """Get the keyframe timestamps (ms) of an mp4 file, in order.
 
-    Uses ffprobe packet index to read keyframe positions from the mp4 file.
-    Returns None if ffprobe fails or no keyframe is found before the offset.
+    Uses ffprobe's packet index. Returns None if ffprobe fails. Cached
+    because recording files never change once written.
     """
+    # ponytail: a transient ffprobe failure is cached too; callers fall back
+    # to whole-clip playback, so the cost is a missed optimization, not an error
     try:
         result = sp.run(
             [
@@ -908,8 +912,7 @@ def get_keyframe_before(path: str, offset_ms: int) -> int | None:
     if result.returncode != 0:
         return None
 
-    offset_s = offset_ms / 1000.0
-    best_ms = None
+    keyframes = []
     for line in result.stdout.decode().strip().splitlines():
         parts = line.strip().split(",")
         if len(parts) != 2:
@@ -918,12 +921,33 @@ def get_keyframe_before(path: str, offset_ms: int) -> int | None:
         if "K" not in flags:
             continue
         try:
-            ts = float(ts_str)
+            keyframes.append(int(float(ts_str) * 1000))
         except ValueError:
             continue
-        if ts <= offset_s:
-            best_ms = int(ts * 1000)
-        else:
-            break
 
-    return best_ms
+    return tuple(sorted(keyframes))
+
+
+def get_keyframe_before(path: str, offset_ms: int) -> int | None:
+    """Get the timestamp (ms) of the last keyframe at or before offset_ms.
+
+    Returns None if ffprobe fails or no keyframe is found before the offset.
+    """
+    before = [k for k in get_keyframes(path) or () if k <= offset_ms]
+    return before[-1] if before else None
+
+
+def clip_key_frame_durations(
+    keyframes: tuple[int, ...] | None, clip_from: int, duration: int
+) -> list[int] | None:
+    """Gaps (ms) between the keyframes inside a served clip range.
+
+    nginx-vod needs these to cut segments shorter than the clip (the
+    bootstrap ladder). Returns None unless the range starts on a keyframe
+    and holds at least two, since one cut point cannot split anything.
+    """
+    inside = [k for k in keyframes or () if clip_from <= k < clip_from + duration]
+    if len(inside) < 2 or inside[0] != clip_from:
+        return None
+
+    return [b - a for a, b in zip(inside, inside[1:])]

@@ -14,6 +14,12 @@ def add_column(migrator, database, table, column, definition):
 
 
 def migrate(migrator, database, fake=False, **kwargs):
+    # peewee_migrate replays applied migrations with fake=True and a mocked
+    # database whenever a later one is pending; get_columns can't run there,
+    # and the SQL would not be executed anyway
+    if fake:
+        return
+
     add_column(migrator, database, "recordings", "s3_key", "VARCHAR(255) NULL")
     add_column(
         migrator, database, "recordings", "evicted", "INTEGER NOT NULL DEFAULT 0"

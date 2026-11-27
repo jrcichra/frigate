@@ -13,6 +13,7 @@ from frigate.api.auth import get_allowed_cameras_for_filter, get_current_user
 from frigate.const import MAX_SEGMENT_DURATION
 from frigate.models import Event, Recordings
 from frigate.test.http_api.base_http_test import AuthTestClient, BaseTestHttp
+from frigate.util.media import clip_key_frame_durations
 
 
 @dataclass(frozen=True)
@@ -676,6 +677,42 @@ class TestHttpMedia(BaseTestHttp):
                             )
                         ],
                     )
+
+    def test_vod_first_clip_declares_real_keyframes(self):
+        """The first clip carries keyframe gaps so nginx-vod can cut the
+        short bootstrap segments; later clips keep one whole-clip entry."""
+        super().insert_mock_recording("first", REQUEST_START - 2, REQUEST_START + 8)
+        super().insert_mock_recording("second", REQUEST_START + 8, REQUEST_START + 18)
+
+        with (
+            AuthTestClient(self.app) as client,
+            patch(
+                "frigate.api.media.get_keyframe_before",
+                side_effect=lambda _path, offset: 2000,
+            ),
+            patch(
+                "frigate.api.media.get_keyframes",
+                return_value=(0, 2000, 4000, 6000, 8000),
+            ),
+        ):
+            response = client.get(
+                f"/vod/front_door/start/{REQUEST_START}/end/{REQUEST_END}"
+            )
+
+        clips = response.json()["sequences"][0]["clips"]
+        assert clips[0]["clipFrom"] == 2000
+        assert clips[0]["keyFrameDurations"] == [2000, 2000, 2000]
+        assert clips[1]["keyFrameDurations"] == [10000]
+
+    def test_clip_key_frame_durations(self):
+        """Gaps cover only the served range and need a leading keyframe."""
+        kf = (0, 2000, 4000, 6000, 8000)
+        assert clip_key_frame_durations(kf, 2000, 6000) == [2000, 2000]
+        assert clip_key_frame_durations(kf, 0, 10000) == [2000] * 4
+        # range not starting on a keyframe, or holding one keyframe
+        assert clip_key_frame_durations(kf, 1000, 6000) is None
+        assert clip_key_frame_durations(kf, 8000, 2000) is None
+        assert clip_key_frame_durations(None, 0, 10000) is None
 
     def test_vod_handles_segment_ending_at_start_with_keyframe_fallbacks(self):
         """VOD keeps a boundary segment when keyframe lookup extends it."""

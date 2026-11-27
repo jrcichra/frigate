@@ -33,6 +33,20 @@ import {
 } from "@/utils/snapshotUtil";
 import { isFirefox } from "react-device-detect";
 
+// sources start at the seek target so nginx-vod's short bootstrap segments
+// apply and the first frame needs ~1s of video, not a whole 10-20s segment.
+// The grid keeps source URLs repeatable for nginx's mapping cache
+const SOURCE_START_GRID_S = 10;
+
+type SourceSeek = {
+  time: number;
+  play: boolean;
+  // the chunk and start the seek was made against; a new chunk or start
+  // supersedes it
+  after: number;
+  startTimestamp?: number;
+};
+
 /**
  * Dynamically switches between video playback and scrubbing preview player.
  */
@@ -150,13 +164,42 @@ export default function DynamicVideoPlayer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [camera, isScrubbing]);
 
-  const onPlayerLoaded = useCallback(() => {
-    if (!controller || !startTimestamp) {
+  // a seek before the current source window (which starts at the last seek
+  // target, not the chunk start) rebuilds the source from that point
+  const [sourceSeek, setSourceSeek] = useState<SourceSeek>();
+  const activeSourceSeek =
+    sourceSeek?.after == timeRange.after &&
+    sourceSeek.startTimestamp == startTimestamp
+      ? sourceSeek
+      : undefined;
+  const anchor = activeSourceSeek?.time ?? startTimestamp;
+  const sourceAfter =
+    anchor !== undefined &&
+    anchor > timeRange.after &&
+    anchor < timeRange.before
+      ? Math.max(
+          timeRange.after,
+          Math.floor(anchor / SOURCE_START_GRID_S) * SOURCE_START_GRID_S,
+        )
+      : timeRange.after;
+
+  useEffect(() => {
+    if (!controller) {
       return;
     }
 
-    controller.seekToTimestamp(startTimestamp, true);
-  }, [startTimestamp, controller]);
+    controller.onSeekOutsideSource = (time, play) => {
+      // later than the chunk is handled by the chunk change
+      if (time >= timeRange.after && time < sourceAfter) {
+        setSourceSeek({
+          time,
+          play,
+          after: timeRange.after,
+          startTimestamp,
+        });
+      }
+    };
+  }, [controller, timeRange, sourceAfter, startTimestamp]);
 
   const onTimeUpdate = useCallback(
     (time: number) => {
@@ -237,14 +280,33 @@ export default function DynamicVideoPlayer({
   const recordingParams = useMemo(
     () => ({
       before: timeRange.before,
-      after: timeRange.after,
+      after: sourceAfter,
     }),
-    [timeRange],
+    [timeRange.before, sourceAfter],
+  );
+  const sourceTimeRange = useMemo<TimeRange>(
+    () => ({ after: recordingParams.after, before: recordingParams.before }),
+    [recordingParams],
   );
   const { data: recordings } = useSWR<Recording[]>(
     [`${camera}/recordings`, recordingParams],
     { revalidateOnFocus: false },
   );
+
+  // the source may start in a gap before its first recording; play from
+  // that recording rather than reporting nothing found
+  const playAnchor =
+    anchor !== undefined && recordings?.length
+      ? Math.max(anchor, recordings[0].start_time)
+      : anchor;
+
+  const onPlayerLoaded = useCallback(() => {
+    if (!controller || !playAnchor) {
+      return;
+    }
+
+    controller.seekToTimestamp(playAnchor, activeSourceSeek?.play ?? true);
+  }, [playAnchor, activeSourceSeek, controller]);
 
   useEffect(() => {
     if (!recordings?.length) {
@@ -257,14 +319,14 @@ export default function DynamicVideoPlayer({
 
     let startPosition = undefined;
 
-    if (startTimestamp) {
+    if (playAnchor) {
       const inpointOffset = calculateInpointOffset(
         recordingParams.after,
         (recordings || [])[0],
       );
 
       startPosition = calculateSeekPosition(
-        startTimestamp,
+        playAnchor,
         recordings,
         inpointOffset,
       );
@@ -291,7 +353,7 @@ export default function DynamicVideoPlayer({
 
     controller.newPlayback({
       recordings: recordings ?? [],
-      timeRange,
+      timeRange: sourceTimeRange,
     });
 
     // we only want this to change when controller or recordings update

@@ -530,6 +530,7 @@ export default function MotionSearchView({
     () => ({
       before: currentTimeRange.before,
       after: currentTimeRange.after,
+      heatmap: true,
     }),
     [currentTimeRange],
   );

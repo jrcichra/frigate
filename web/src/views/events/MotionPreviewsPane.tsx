@@ -776,6 +776,7 @@ export default function MotionPreviewsPane({
           {
             after: Math.floor(recordingTimeRange.after),
             before: Math.ceil(recordingTimeRange.before),
+            heatmap: true,
           },
         ]
       : null,

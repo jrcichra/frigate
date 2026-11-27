@@ -11,7 +11,7 @@ from fastapi import Request
 
 from frigate.api.auth import get_allowed_cameras_for_filter, get_current_user
 from frigate.const import MAX_SEGMENT_DURATION
-from frigate.models import Recordings
+from frigate.models import Event, Recordings
 from frigate.test.http_api.base_http_test import AuthTestClient, BaseTestHttp
 
 
@@ -75,7 +75,7 @@ class TestHttpMedia(BaseTestHttp):
 
     def setUp(self):
         """Set up test fixtures."""
-        super().setUp([Recordings])
+        super().setUp([Event, Recordings])
         self.app = super().create_app()
 
         # Mock get_current_user for all tests
@@ -483,6 +483,117 @@ class TestHttpMedia(BaseTestHttp):
             assert len(summary) == 1
             assert "2024-03-10" in summary
             assert summary["2024-03-10"] is True
+
+    def test_recordings_summary_skips_empty_gaps(self):
+        """Sparse days across cameras are found without gap days marked."""
+        tz = pytz.timezone("America/New_York")
+
+        def noon(day: int) -> float:
+            return tz.localize(datetime(2024, 1, day, 12, 0, 0)).timestamp()
+
+        rows = [
+            ("a", "front_door", noon(1)),
+            ("b", "back_door", noon(2)),
+            ("c", "front_door", noon(20)),
+            # starts late on the 25th local time and runs past midnight
+            ("d", "back_door", noon(25) + 11.9 * 3600),
+        ]
+
+        async def both_cameras(_request: Request):
+            return ["front_door", "back_door"]
+
+        self.app.dependency_overrides[get_allowed_cameras_for_filter] = both_cameras
+
+        with AuthTestClient(self.app) as client:
+            for rec_id, camera, start in rows:
+                Recordings.insert(
+                    id=rec_id,
+                    path=f"/media/recordings/{rec_id}.mp4",
+                    camera=camera,
+                    start_time=start,
+                    end_time=start + 600,
+                    duration=600,
+                    motion=1,
+                    objects=0,
+                ).execute()
+
+            response = client.get(
+                "/recordings/summary",
+                params={"timezone": "America/New_York", "cameras": "all"},
+            )
+
+        assert response.status_code == 200, response.text
+        assert list(response.json()) == [
+            "2024-01-01",
+            "2024-01-02",
+            "2024-01-20",
+            "2024-01-25",
+        ], response.json()
+
+    def test_camera_recordings_summary_hours(self):
+        """Per-camera summary groups by local hour and sums each hour."""
+        tz = pytz.timezone("America/New_York")
+        start = tz.localize(datetime(2024, 3, 10, 9, 0, 0)).timestamp()
+
+        with AuthTestClient(self.app) as client:
+            for i, motion in enumerate((5, 7, 11)):
+                Recordings.insert(
+                    id=f"hour_{i}",
+                    path=f"/media/recordings/hour_{i}.mp4",
+                    camera="front_door",
+                    start_time=start + i * 1200,
+                    end_time=start + i * 1200 + 10,
+                    duration=10,
+                    motion=motion,
+                    objects=1,
+                ).execute()
+            Recordings.insert(
+                id="next_hour",
+                path="/media/recordings/next_hour.mp4",
+                camera="front_door",
+                start_time=start + 3600,
+                end_time=start + 3610,
+                duration=10,
+                motion=2,
+                objects=0,
+            ).execute()
+
+            response = client.get(
+                "/front_door/recordings/summary",
+                params={"timezone": "America/New_York"},
+            )
+
+        assert response.status_code == 200
+        days = response.json()
+        assert len(days) == 1
+        assert days[0]["day"] == "2024-03-10"
+        hours = {h["hour"]: h for h in days[0]["hours"]}
+        assert hours["09"]["motion"] == 23
+        assert hours["09"]["duration"] == 30
+        assert hours["10"]["motion"] == 2
+
+    def test_recordings_heatmap_is_opt_in(self):
+        """The motion heatmap is only returned when requested."""
+        with AuthTestClient(self.app) as client:
+            Recordings.insert(
+                id="heat",
+                path="/media/recordings/heat.mp4",
+                camera="front_door",
+                start_time=1000,
+                end_time=1010,
+                duration=10,
+                motion=1,
+                objects=0,
+                motion_heatmap={"0": 255},
+            ).execute()
+            params = {"after": 990, "before": 1020}
+            plain = client.get("/front_door/recordings", params=params).json()
+            heat = client.get(
+                "/front_door/recordings", params={**params, "heatmap": True}
+            ).json()
+
+        assert "motion_heatmap" not in plain[0]
+        assert heat[0]["motion_heatmap"] == {"0": 255}
 
     def test_recordings_handles_all_range_relations(self):
         """Recordings return every interval relation that touches the range."""

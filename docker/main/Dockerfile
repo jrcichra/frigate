@@ -346,6 +346,9 @@ COPY web/package.json web/package-lock.json ./
 RUN npm install
 
 COPY web/ ./
+# the default heap sits right at what tsc + vite need, so the build OOMs
+# depending on the runner
+ENV NODE_OPTIONS=--max-old-space-size=6144
 RUN npm run build \
     && mv dist/BASE_PATH/monacoeditorwork/* dist/assets/ \
     && rm -rf dist/BASE_PATH

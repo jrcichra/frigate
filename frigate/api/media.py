@@ -595,7 +595,10 @@ async def vod_ts(
         end_ts,
         force_discontinuity,
     )
-    recordings = (
+    # Buffer the whole (time-bounded) row set before the loop: it awaits per
+    # recording for keyframes, and a cursor left open across an await races
+    # with anything else touching the connection.
+    recordings = list(
         Recordings.select(
             Recordings.path,
             Recordings.duration,
@@ -609,7 +612,6 @@ async def vod_ts(
             Recordings.end_time >= start_ts,
         )
         .order_by(Recordings.start_time.asc())
-        .iterator()
     )
 
     clips = []

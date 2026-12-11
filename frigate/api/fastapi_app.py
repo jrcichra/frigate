@@ -93,27 +93,23 @@ def create_fastapi_app(
         plugins=(plugins.ForwardedForPlugin(),),
     )
 
-    # Middleware to connect to DB before and close connection after request
-    # https://github.com/fastapi/full-stack-fastapi-template/issues/224#issuecomment-737423886
-    # https://fastapi.tiangolo.com/tutorial/middleware/#before-and-after-the-response
     @app.middleware("http")
     async def frigate_middleware(request: Request, call_next):
-        # Before request
         if not check_csrf(request):
             return JSONResponse(
                 content={"success": False, "message": "Missing CSRF header"},
                 status_code=401,
             )
 
-        if database.is_closed():
-            database.connect()
-
-        response = await call_next(request)
-
-        # After request https://stackoverflow.com/a/75487519
-        if not database.is_closed():
-            database.close()
-        return response
+        # No per-request database.connect()/close(): peewee connections are
+        # thread-local and auto-connect on first use, so the connect/close
+        # pair only ever managed the event loop thread's connection -- and
+        # closing it after each request pulls it out from under any async
+        # handler still iterating a query (vod_ts awaits keyframe lookups
+        # mid-loop), raising "Cannot operate on a closed database" and, on
+        # a close racing an active cursor, taking the interpreter down with
+        # a fatal GIL error.
+        return await call_next(request)
 
     @app.on_event("startup")
     async def startup():
